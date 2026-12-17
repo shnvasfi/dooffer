@@ -1598,7 +1598,7 @@ function loadDb(src){
   return (d && d.machines && d.machines.length) ? d : normalizeEmbedded();
 }
 const DB_VERSION = 20260819;
-const APP_BUILD = "2026.12.17-1";   // gömülü liste sürümü (Ağustos 2026)
+const APP_BUILD = "2026.12.17-2";   // gömülü liste sürümü (Ağustos 2026)
 let DB = null, dbNotice = "";
 try{ DB = JSON.parse(localStorage.getItem("yq_db")); }catch(e){}     // PDF listesi (göç kontrolü için)
 if(!DB || !DB.machines || !DB.machines.length){
@@ -4021,9 +4021,66 @@ async function pdfArchiveDel(no){
     tx.onerror = () => rej(tx.error);
   });
 }
+/* sürüm 2026.12.17-2: ORTAK GEÇMİŞ — kullanıcının bütün cihazlarındaki teklifler (merkezi tablodaki gizli "Teklif Kayıtları").
+   Kayıt teklif tabloya gönderilirken gider (sheetSend). Geçmiş açılınca / girişte diğer cihazlardaki değişiklikler indirilir.
+   Her cihaz kendi eski geçmişini bir kez yükler. Geçmiş'ten silinen teklif tüm cihazlardan silinir (tablodaki satırlar değişmez).
+   PDF ve kartvizit fotoğrafı buluta gitmez: başka cihazda "📄 PDF" ile kayıttan yeniden üretilir. */
+const KAYIT_SINCE = "yq_kayit_since", KAYIT_YUK = "yq_kayit_yuklendi", KAYIT_SILQ = "yq_kayit_silq";
+function kayitBulut(r){ const k = Object.assign({}, r); delete k.blob; delete k.card; delete k.uzak; if(r.card) k.kartVar = 1; return k; }
+function kayitAdres(){ const a = getAuth(), u = sheetUrl(); return (a && a.code && isScriptUrl(u)) ? {a, u} : null; }
+async function kayitPost(body){
+  const x = kayitAdres(); if(!x) return null;
+  try{ const r = await fetch(x.u, {method: "POST", body: JSON.stringify(Object.assign({kod: x.a.code, token: x.a.token || ""}, body))}); return await r.json(); }catch(e){ return null; }
+}
+let kayitMesgul = null;
+function kayitSenk(){
+  if(kayitMesgul) return kayitMesgul;
+  kayitMesgul = (async () => {
+    const x = kayitAdres(); if(!x) return "yok";
+    // 1) bekleyen silmeler
+    let silq = []; try{ silq = JSON.parse(localStorage.getItem(KAYIT_SILQ) || "[]"); }catch(e){}
+    for(const no of silq.slice()){ const j = await kayitPost({kayitSil: no}); if(j && j.ok) silq = silq.filter(n => n !== no); }
+    localStorage.setItem(KAYIT_SILQ, JSON.stringify(silq));
+    // 2) bu cihazın eski geçmişi (bir kez)
+    if(localStorage.getItem(KAYIT_YUK) !== x.a.code){
+      const tum = (await pdfArchiveAll()).filter(r => r && r.no && !r.uzak && (!r.user || r.user === x.a.code)).map(kayitBulut);
+      let tamam = true;
+      for(let i = 0; i < tum.length; i += 20){ const j = await kayitPost({kayitlar: tum.slice(i, i + 20)}); if(!j || !j.ok){ tamam = false; break; } }
+      if(tamam) localStorage.setItem(KAYIT_YUK, x.a.code);
+    }
+    // 3) diğer cihazlardaki değişiklikleri indir
+    const skey = KAYIT_SINCE + "_" + x.a.code;
+    const since = localStorage.getItem(skey) || "0";
+    const r = await fetch(x.u + (x.u.indexOf("?") >= 0 ? "&" : "?") + "kayitlar=1&kod=" + encodeURIComponent(x.a.code) + "&token=" + encodeURIComponent(x.a.token || "") + "&since=" + since + "&t=" + Date.now(), {cache: "no-store"});
+    const j = await r.json();
+    if(!j || !j.ok) return "hata";
+    for(const it of (j.kayitlar || [])){
+      if(it.sil){ try{ await pdfArchiveDel(it.no); }catch(e){} continue; }
+      const k = it.k; if(!k || !k.no) continue;
+      const yerel = await pdfArchiveGet(k.no);
+      if(!yerel || Number(k.ts || 0) > Number(yerel.ts || 0)) await pdfArchivePut(Object.assign({}, k, {uzak: 1}));
+    }
+    if(j.simdi) localStorage.setItem(skey, String(j.simdi));
+    return "tamam";
+  })().catch(() => "hata").finally(() => { setTimeout(() => { kayitMesgul = null; }, 0); });
+  return kayitMesgul;
+}
+// başka cihazda hazırlanan teklifin PDF'i: kayıttan yeniden üretilir ve bu cihazda saklanır
+async function pdfYeniden(r){
+  loadQuoteForEdit(r);
+  showQuote();
+  if(!await ensureLib("html2pdf")){ uiAlert(t("shareFail") + "PDF"); return; }
+  await new Promise(res => setTimeout(res, 300));
+  const f = await makePdf();
+  try{ await pdfArchivePut(Object.assign({}, r, {blob: f})); }catch(e){}
+  $("pdfViewTitle").textContent = t("quoteT") + " " + r.no;
+  $("pdfViewFrame").src = URL.createObjectURL(f);
+  $("pdfView").style.display = "flex";
+}
 async function renderHist(){
   const box = $("histList");
   box.innerHTML = "<div style='color:var(--muted);padding:14px 0;'>" + t("loading") + "</div>";
+  try{ await Promise.race([kayitSenk(), new Promise(res => setTimeout(res, 8000))]); }catch(e){}   // internet yoksa / yavaşsa yerel liste
   try{
     const recs = (await pdfArchiveAll()).sort((a,b) => (b.ts||0) - (a.ts||0));
     if(!recs.length){ box.innerHTML = "<div style='color:var(--muted);padding:14px 0;'>" + t("histEmpty") + "</div>"; return; }
@@ -4039,9 +4096,11 @@ async function renderHist(){
         ${r.card ? '<button class="btn sec hcard" style="flex:none;padding:8px 10px;font-size:13px;">🪪</button>' : ''}
         ${r.blob ? '<button class="btn pri hopen" style="flex:none;padding:8px 12px;font-size:13px;">' + t("hOpen") + '</button>' +
                    '<button class="btn sec hshare" style="flex:none;padding:8px 12px;font-size:13px;">' + t("hShare") + '</button>'
-                 : '<span style="font-size:12px;color:var(--muted);white-space:nowrap;">' + t("noPdf") + '</span>'}
+                 : '<button class="btn pri hpdf" style="flex:none;padding:8px 12px;font-size:13px;" title="' + escH(t("noPdf")) + '">📄 PDF</button>'}
         <button class="delx hdel" style="flex:none;">✕</button>`;
       row.querySelector(".hedit").onclick = () => loadQuoteForEdit(r);
+      const hpdf = row.querySelector(".hpdf");
+      if(hpdf) hpdf.onclick = () => pdfYeniden(r).catch(e => uiAlert(t("shareFail") + (e && e.message || e)));
       const hc = row.querySelector(".hcard");
       if(hc) hc.onclick = () => {
         $("pdfViewTitle").textContent = "Kartvizit — " + r.no;
@@ -4064,7 +4123,13 @@ async function renderHist(){
         }catch(e){ if(e.name !== "AbortError") uiAlert(t("shareFail") + e.message); }
       };
       row.querySelector(".hdel").onclick = async () => {
-        if(await uiConfirm(t("delQ", {no: r.no}))){ await pdfArchiveDel(r.no); renderHist(); }
+        if(await uiConfirm(t("delQ", {no: r.no}))){
+          await pdfArchiveDel(r.no);
+          // sürüm 2026.12.17-2: tüm cihazlardan sil (internet yoksa sonra)
+          let silq = []; try{ silq = JSON.parse(localStorage.getItem(KAYIT_SILQ) || "[]"); }catch(e){}
+          if(silq.indexOf(r.no) < 0) silq.push(r.no); localStorage.setItem(KAYIT_SILQ, JSON.stringify(silq));
+          renderHist();
+        }
       };
       box.appendChild(row);
     });
@@ -4395,7 +4460,7 @@ async function sheetFlush(){
 }
 async function sheetSend(rec){
   if(!sheetUrl()) return;
-  const payload = {no:rec.no, v:2, qid: rec.qid || "", rows:sheetRows(rec)};   // v:2 = Makine Adı | Stok Kodu | Stok Adı kolonları
+  const payload = {no:rec.no, v:2, qid: rec.qid || "", rows:sheetRows(rec), kayit: kayitBulut(rec)};   // v:2 = Makine Adı | Stok Kodu | Stok Adı kolonları; kayit: ortak geçmiş (sürüm 2026.12.17-2)
   if(!await sheetPost(payload)) sheetQueue(payload);
 }
 setTimeout(() => sheetFlush().then(() => { try{ updateSheetInfo(); }catch(e){} }), 3000);
@@ -4838,6 +4903,7 @@ function applyAuth(j){
   try{ paintRaporBtn(); }catch(e){}
   if(j.listeler && typeof j.listeler === "object"){ try{ localStorage.setItem(LISTE_KEY, JSON.stringify(j.listeler)); listeUygula(listeBirlesik()); }catch(e){} }   // sürüm 2026.11.27-2
   setTimeout(() => { try{ canliKontrol(false); }catch(e){} }, 1200);   // sürüm 2026.11.28-4: canlı fiyat / liste dosyası
+  setTimeout(() => { try{ kayitSenk(); }catch(e){} }, 3500);           // sürüm 2026.12.17-2: ortak geçmiş
   setTimeout(() => { try{ adlariGonder(); }catch(e){} }, 1500);
 }
 // sürüm 2026.11.25-5: Excel fiyat listesindeki Türkçe / İngilizce adları tabloya gönderir (fiyat gitmez; yalnız stok kodu + adlar).
