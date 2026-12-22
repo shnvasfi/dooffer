@@ -1598,7 +1598,7 @@ function loadDb(src){
   return (d && d.machines && d.machines.length) ? d : normalizeEmbedded();
 }
 const DB_VERSION = 20260819;
-const APP_BUILD = "2026.12.22-1";   // gömülü liste sürümü (Ağustos 2026)
+const APP_BUILD = "2026.12.22-2";   // gömülü liste sürümü (Ağustos 2026)
 let DB = null, dbNotice = "";
 try{ DB = JSON.parse(localStorage.getItem("yq_db")); }catch(e){}     // PDF listesi (göç kontrolü için)
 if(!DB || !DB.machines || !DB.machines.length){
@@ -2106,6 +2106,7 @@ const bankaSecili = () => (BANKA_L.find(x => x[0] === $("bkSec").value) || [""])
 $("bkSec").addEventListener("change", () => { localStorage.setItem("yq_bank", $("bkSec").value); bankaGuncelle(); });
 // sürüm 2026.11.28-4: canlı dosyadaki (Drive) liste sekmeleri tablodaki Ayarlar listelerinin önüne geçer
 const CANLI_TS = "yq_canli_ts", CANLI_LST = "yq_canli_listeler";
+const CANLI_OKUYUCU = "2";   // sürüm 2026.12.22-2: okuyucu değişince (ör. cari listesi eklendi) dosya değişmese de bir kez yeniden okunur
 function listeBirlesik(){ let a = {}, b = {}; try{ a = JSON.parse(localStorage.getItem(LISTE_KEY) || "{}") || {}; }catch(e){} try{ b = JSON.parse(localStorage.getItem(CANLI_LST) || "{}") || {}; }catch(e){} return Object.assign({}, a, b); }
 setTimeout(() => { try{ teslimEtiket(); }catch(e){} try{ listeUygula(listeBirlesik()); }catch(e){} try{ bankaKur(); }catch(e){} }, 0);   // tüm tanımlar yüklendikten sonra
 const LEAD_KEY = "yq_lead";
@@ -5008,13 +5009,13 @@ async function canliKontrol(elle){
     const q = tur => u + (u.indexOf("?") >= 0 ? "&" : "?") + "canli=" + tur + "&kod=" + encodeURIComponent(a.code) + "&token=" + encodeURIComponent(a.token || "") + "&t=" + Date.now();
     const m = await (await fetch(q("meta"), {cache: "no-store"})).json();
     if(!m || !m.ok) return (m && m.reason) || "hata";
-    if(!elle && String(m.guncel) === localStorage.getItem(CANLI_TS)) return "guncel";
+    if(!elle && String(m.guncel) + "|" + CANLI_OKUYUCU === localStorage.getItem(CANLI_TS)) return "guncel";
     if(!await ensureLib("XLSX")) return "hata";
     const d = await (await fetch(q("dosya"), {cache: "no-store"})).json();
     if(!d || !d.ok || !d.b64) return "hata";
     const wb = XLSX.read(d.b64, {type: "base64"});
     const r = canliUygula(wb, d.guncel);
-    localStorage.setItem(CANLI_TS, String(d.guncel));
+    localStorage.setItem(CANLI_TS, String(d.guncel) + "|" + CANLI_OKUYUCU);
     if(elle) uiAlert("Canlı dosya yüklendi (" + new Date(+d.guncel).toLocaleString("tr-TR") + ")\n\n" + (r.makine ? "• Fiyat listesi: " + r.makine + " makine, " + r.opsiyon + " opsiyon\n" : "• Fiyat sekmesi bulunamadı (mevcut liste kullanılıyor)\n") + (r.listeler.length ? "• Listeler: " + r.listeler.join(", ") : ""));
     return "yuklendi";
   }catch(e){ if(elle) uiAlert("Canlı dosya okunamadı: " + (e && e.message || e)); return "hata"; }
