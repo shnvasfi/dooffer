@@ -1598,7 +1598,7 @@ function loadDb(src){
   return (d && d.machines && d.machines.length) ? d : normalizeEmbedded();
 }
 const DB_VERSION = 20260819;
-const APP_BUILD = "2026.12.17-2";   // gömülü liste sürümü (Ağustos 2026)
+const APP_BUILD = "2026.12.22-1";   // gömülü liste sürümü (Ağustos 2026)
 let DB = null, dbNotice = "";
 try{ DB = JSON.parse(localStorage.getItem("yq_db")); }catch(e){}     // PDF listesi (göç kontrolü için)
 if(!DB || !DB.machines || !DB.machines.length){
@@ -2056,6 +2056,7 @@ let TESLIM_L = [["EXW","Fabrikada teslim","Ex Works",0,0],["FCA","Taşıyıcıya
   ["CIP","Taşıma ve sigorta ödenmiş olarak","Carriage and Insurance Paid To",1,1],["DAP","Belirlenen yerde teslim","Delivered at Place",1,1],["DPU","Boşaltılmış olarak yerinde teslim","Delivered at Place Unloaded",1,1],
   ["DDP","Gümrük vergileri ödenmiş olarak teslim","Delivered Duty Paid",0,0],["FAS","Gemi doğrultusunda masrafsız","Free Alongside Ship",0,0],["FOB","Gemide masrafsız","Free On Board",0,0],
   ["CFR","Masraflar ve navlun","Cost and Freight",1,0],["CIF","Masraflar, sigorta ve navlun","Cost, Insurance and Freight",1,1]];
+const TESLIM_VARS = TESLIM_L.map(r => r.slice());   // Incoterms'teki olağan navlun / sigorta kuralları (canlı listede kolon yoksa)
 const teslimAciklama = k => { const r = TESLIM_L.find(x => x[0] === k); return r ? (DOC_LANG === "tr" ? (r[1] || r[2]) : (r[2] || r[1])) : ""; };
 function teslimEtiket(){
   [...$("delTerm").options].forEach(o => { if(!o.value) return; const a = teslimAciklama(o.value); o.textContent = o.value + (a ? " – " + a : ""); });
@@ -2263,9 +2264,21 @@ setTimeout(() => {
   attachSug($("cCompany"), q => {
     const seen = {}, out = [];
     CUSTOMERS.forEach(c => { if(c.company && sugMatch(c.company, q)){ const k = normTxt(c.company) + "|" + normTxt(c.person); if(!seen[k]){ seen[k] = 1; out.push({v: c.company, sub: [c.person, c.city, c.country].filter(Boolean).join(" • "), c}); } } });
-    return q.trim() || out.length < 30 ? out : [];
-  }, it => applyCustomer(it.c));
-  attachSug($("cPerson"), q => CUSTOMERS.filter(c => c.person && sugMatch(c.person, q)).map(c => ({v: c.person, sub: [c.company, c.city].filter(Boolean).join(" • "), c})), it => applyCustomer(it.c));
+    // sürüm 2026.12.22-1: ERP cari listesinden (en az 2 harf)
+    cariAra(q, 30).forEach(r => { const k = normTxt(r[1]); if(seen["erp|" + k]) return; seen["erp|" + k] = 1; const kisi = cariVarsayilan(r[0]); out.push({v: r[1], sub: ["ERP " + r[0], kisi && kisi[1], r[3], r[2]].filter(Boolean).join(" • "), cari: r}); });
+    return q.trim() || out.length < 30 ? out.slice(0, 30) : [];
+  }, it => { if(it.cari) cariUygula(it.cari); else applyCustomer(it.c); });
+  attachSug($("cPerson"), q => {
+    const out = CUSTOMERS.filter(c => c.person && sugMatch(c.person, q)).map(c => ({v: c.person, sub: [c.company, c.city].filter(Boolean).join(" • "), c}));
+    // sürüm 2026.12.22-1: seçili ERP firmasının ilgili kişileri önce, sonra ad ile arama
+    const kod = localStorage.getItem("yq_cariKod") || "";
+    const firma = kod ? (CARI_IDX.byKod[kod] || null) : null;
+    const seen = {};
+    (kod ? (CARI_IDX.kisi[kod] || []) : []).filter(k => !q.trim() || sugMatch(k[1], q)).forEach(k => { seen[k[0] + "|" + k[1]] = 1; out.unshift({v: k[1], sub: [firma && firma[1], k[2], k[3]].filter(Boolean).join(" • "), kisi: k}); });
+    if(q.trim().length >= 2) kisiAra(q, 20).forEach(k => { if(seen[k[0] + "|" + k[1]]) return; const f = CARI_IDX.byKod[k[0]]; out.push({v: k[1], sub: [f && f[1], k[2]].filter(Boolean).join(" • "), kisi: k}); });
+    return out.slice(0, 30);
+  }, it => { if(it.kisi) kisiUygula(it.kisi); else applyCustomer(it.c); });
+  $("cCompany").addEventListener("input", () => localStorage.removeItem("yq_cariKod"));   // elle yazılırsa ERP bağlantısı kalkar
   // sürüm 2026.11.28-1: Ödeme — listeden seçilir (teklif dilinde). Elle yazılan değer kutudan çıkınca silinir; eski teklifteki metne dokunulmadıysa kalır.
   let odemeIlk = null;
   $("cPayment").addEventListener("focus", () => { if(odemeIlk === null) odemeIlk = $("cPayment").value; });
@@ -2490,6 +2503,7 @@ function nextQuoteNo(){
   $("pfNo").value = no;
   localStorage.setItem("yq_pfNo", no);
   localStorage.removeItem("yq_bank");             // sürüm 2026.11.28-1: yeni teklifte banka hesabı para birimine göre
+  localStorage.removeItem("yq_cariKod");          // sürüm 2026.12.22-1
   localStorage.setItem("yq_qid", yeniKimlik());   // sürüm 2026.11.25-2: her teklifin değişmeyen kimliği (numara çakışmasında tablo eskisini korur)
   try{ paintEditBar(); }catch(e){}
   return no;
@@ -2830,6 +2844,58 @@ async function loadCustomers(){
   fill("dlCompany", Object.keys(comps).map(k => [k, comps[k]]));
   fill("dlPerson", out.filter(c => c.person).map(c => [c.person, c.company]));
 }
+/* sürüm 2026.12.22-1: ERP CARİ LİSTESİ — canlı dosyadaki "Cari Listesi" ve "Cari İlgili Kişi Listesi" sekmeleri.
+   Firma adı yazarken ERP firmaları da önerilir; seçilince ülke, şehir, varsayılan ilgili kişi, telefon ve e-posta dolar.
+   İlgili kişi yazarken önce seçili firmanın kişileri gelir. Veri cihazda IndexedDB'de saklanır (canlı dosya değişince yenilenir). */
+let CARI_IDX = {c: [], n: [], byKod: {}, kisi: {}, k: [], kn: []};
+function cariKur(D){
+  const c = (D && D.c) || [], k = (D && D.k) || [];
+  const byKod = {}, kisi = {};
+  c.forEach(r => { if(r[0]) byKod[r[0]] = r; });
+  k.forEach(r => { (kisi[r[0]] = kisi[r[0]] || []).push(r); });
+  Object.keys(kisi).forEach(x => kisi[x].sort((a, b) => b[4] - a[4]));   // varsayılan kişi önce
+  CARI_IDX = {c, n: c.map(r => normTxt(r[1])), byKod, kisi, k, kn: k.map(r => normTxt(r[1]))};
+}
+setTimeout(() => { kvGet("cari").then(D => { if(D) cariKur(D); }).catch(() => {}); }, 0);
+function cariAra(q, lim){
+  const b = normTxt(q); if(b.length < 2) return [];
+  const bas = [], ic = [];
+  for(let i = 0; i < CARI_IDX.n.length && bas.length < lim; i++){ const p = CARI_IDX.n[i].indexOf(b); if(p === 0) bas.push(CARI_IDX.c[i]); else if(p > 0 && ic.length < lim) ic.push(CARI_IDX.c[i]); }
+  return bas.concat(ic).slice(0, lim);
+}
+function kisiAra(q, lim){
+  const b = normTxt(q); if(b.length < 2) return [];
+  const out = [];
+  for(let i = 0; i < CARI_IDX.kn.length && out.length < lim; i++) if(CARI_IDX.kn[i].indexOf(b) >= 0) out.push(CARI_IDX.k[i]);
+  return out;
+}
+const cariVarsayilan = kod => (CARI_IDX.kisi[kod] || [])[0] || null;
+const epostaMi = v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || "").trim());
+function cariUygula(r, kisi){
+  const set = (id, v) => { $(id).value = v || ""; localStorage.setItem("yq_" + id, v || ""); };
+  set("cCompany", r[1]);
+  localStorage.setItem("yq_cariKod", r[0] || "");
+  if(r[2]){
+    set("cCountry", regionName(r[2], typeof DOC_LANG !== "undefined" ? DOC_LANG : UI_LANG));
+    if(r[3]){ (USED_CITIES[r[2]] = USED_CITIES[r[2]] || []); if(!USED_CITIES[r[2]].some(x => normTxt(x) === normTxt(r[3]))) USED_CITIES[r[2]].push(r[3]); }
+  }
+  syncCountry();
+  if(r[3]){ set("cCity", r[3]); syncCity(); }
+  const k = kisi || cariVarsayilan(r[0]);
+  set("cPerson", k ? k[1] : "");
+  set("cPhone", (k && k[2]) || r[4] || "");
+  const m = (k && epostaMi(k[3]) && k[3]) || (epostaMi(r[5]) && r[5]) || "";
+  set("cMail", m);
+  try{ tirnakTemizle(); }catch(e){}
+}
+function kisiUygula(k){
+  const r = CARI_IDX.byKod[k[0]];
+  if(r && localStorage.getItem("yq_cariKod") !== k[0]){ cariUygula(r, k); return; }   // başka firmanın kişisi: firma bilgileri de gelir
+  const set = (id, v) => { $(id).value = v || ""; localStorage.setItem("yq_" + id, v || ""); };
+  set("cPerson", k[1]);
+  if(k[2]) set("cPhone", k[2]);
+  if(epostaMi(k[3])) set("cMail", k[3]);
+}
 function applyCustomer(c){
   if(!c) return;
   [["cCompany", c.company], ["cPerson", c.person], ["cPhone", c.phone], ["cMail", c.mail], ["cCity", c.city], ["cCountry", c.country]].forEach(([id, v]) => {
@@ -2969,7 +3035,7 @@ function currentQuoteRecord(){
     country: ulkeKayit(), countryCode: countryCodeOf($("cCountry").value),
     mode: localStorage.getItem("yq_mode") || "", user: (localStorage.getItem("yq_dev") || ""),
     cur: qcur2, incoTerm: $("incoTerm").value, incoPlace: $("incoPlace").value,
-    delTerm: $("delTerm").value, delPlace: $("delPlace").value, payment: $("cPayment").value, bank: bankaSecili(),
+    delTerm: $("delTerm").value, delPlace: $("delPlace").value, payment: $("cPayment").value, bank: bankaSecili(), cariKod: localStorage.getItem("yq_cariKod") || "",
     freight: parseAmt($("exFreightAmt").value), insurance: parseAmt($("exInsAmt").value),
     listTotal: quoteListTotal(), netTotal: quoteTotal(),
     listTotals: quoteListTotals(), netTotals: quoteTotals(),      // iki para birimli teklif: para birimine göre
@@ -3888,6 +3954,7 @@ function renderCard(){
 }
 function clearCard(){ cardData = null; localStorage.removeItem("yq_card"); renderCard(); }
 function clearCustomer(){
+  localStorage.removeItem("yq_cariKod");
   ["cPerson","cCompany","cPhone","cMail","cCity","cCountry","cPayment","incoTerm","incoPlace","delTerm","delPlace","exFreightAmt","exInsAmt"].forEach(id => {
     $(id).value = ""; localStorage.removeItem("yq_" + id);
   });
@@ -3981,8 +4048,8 @@ renderCard();
 function idbOpen(){
   return new Promise((res, rej) => {
     if(!window.indexedDB){ rej(new Error("desteklenmiyor")); return; }
-    const r = indexedDB.open("dooffer", 1);
-    r.onupgradeneeded = () => r.result.createObjectStore("pdfs", {keyPath:"no"});
+    const r = indexedDB.open("dooffer", 2);   // sürüm 2026.12.22-1: "kv" deposu (ERP cari listesi)
+    r.onupgradeneeded = () => { const d = r.result; if(!d.objectStoreNames.contains("pdfs")) d.createObjectStore("pdfs", {keyPath:"no"}); if(!d.objectStoreNames.contains("kv")) d.createObjectStore("kv"); };
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
   });
@@ -3996,6 +4063,8 @@ async function pdfArchivePut(rec){
     tx.onerror = () => rej(tx.error);
   });
 }
+async function kvPut(k, v){ const db = await idbOpen(); return new Promise((res, rej) => { const tx = db.transaction("kv", "readwrite"); tx.objectStore("kv").put(v, k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }); }
+async function kvGet(k){ const db = await idbOpen(); return new Promise((res, rej) => { const rq = db.transaction("kv").objectStore("kv").get(k); rq.onsuccess = () => res(rq.result || null); rq.onerror = () => rej(rq.error); }); }
 async function pdfArchiveAll(){
   const db = await idbOpen();
   return new Promise((res, rej) => {
@@ -4175,6 +4244,7 @@ function loadQuoteForEdit(r){
   setF("cPayment", r.payment); setF("incoTerm", r.incoTerm); setF("incoPlace", r.incoPlace);
   setF("delTerm", r.delTerm); setF("delPlace", r.delPlace);
   try{ secimKoru($("incoTerm"), r.incoTerm || ""); secimKoru($("delTerm"), r.delTerm || ""); renderExtra(); }catch(e){}   // listede olmayan eski teslim şekli de seçili kalır
+  try{ if(r.cariKod) localStorage.setItem("yq_cariKod", r.cariKod); else localStorage.removeItem("yq_cariKod"); }catch(e){}
   try{ if(r.bank) localStorage.setItem("yq_bank", r.bank); else localStorage.removeItem("yq_bank"); bankaGuncelle(); }catch(e){}
   setF("exFreightAmt", r.freight ? String(r.freight).replace(".", ",") : "");
   setF("exInsAmt", r.insurance ? String(r.insurance).replace(".", ",") : "");
@@ -4202,7 +4272,7 @@ $("editBarX").onclick = () => { editingNo = null; paintEditBar(); };
 $("btnVcf").onclick = () => saveToContacts();
 $("btnClearC").onclick = async () => {
   if(!await uiConfirm(t("clearCConf"))) return;
-  ["cCompany","cPerson","cPhone","cMail","cCity","cCountry"].forEach(id => { $(id).value = ""; localStorage.removeItem("yq_" + id); });
+  ["cCompany","cPerson","cPhone","cMail","cCity","cCountry"].forEach(id => { $(id).value = ""; localStorage.removeItem("yq_" + id); }); localStorage.removeItem("yq_cariKod");
   localStorage.removeItem("yq_cCountryCode");
   try{ fillCityDl(); }catch(e){}
   try{ $("cCompany").focus(); }catch(e){}
@@ -4965,8 +5035,9 @@ function canliUygula(wb, guncel){
     }
   }
   // 2) liste sekmeleri (sekme ve kolon adından bulunur; Aktif = HAYIR alınmaz)
-  const nk = v => String(v == null ? "" : v).toLocaleUpperCase("tr").replace(/[^0-9A-ZÇĞİÖŞÜ]/g, "");
-  const sayfa = ad => { const sn = wb.SheetNames.find(x => nk(x) === nk(ad)); return sn ? XLSX.utils.sheet_to_json(wb.Sheets[sn], {header: 1, defval: "", raw: true}) : null; };
+  const nk = v => String(v == null ? "" : v).toLocaleUpperCase("tr").replace(/İ/g, "I").replace(/[^0-9A-ZÇĞIÖŞÜ]/g, "");   // İ/I farkı yok (EMAIL = EMAİL)
+  // sürüm 2026.12.22-1: sekme ve kolon için birden fazla ad kabul edilir (ör. "Ödeme Tipleri", "Lead Etiketi")
+  const sayfa = ad => { const adlar = [].concat(ad).map(nk); const sn = wb.SheetNames.find(x => adlar.indexOf(nk(x)) >= 0); return sn ? XLSX.utils.sheet_to_json(wb.Sheets[sn], {header: 1, defval: "", raw: true}) : null; };
   const hayirMi = v => /^(HAYIR|H|NO|N|0|FALSE|YANLIŞ)$/i.test(String(v == null ? "" : v).trim());
   const evetMi = v => /^(EVET|E|YES|Y|1|TRUE|DOĞRU)$/i.test(String(v == null ? "" : v).trim());
   const S = v => String(v == null ? "" : v).trim();
@@ -4976,20 +5047,39 @@ function canliUygula(wb, guncel){
   };
   const oku = (ad, kolonlar, f) => {
     const R = sayfa(ad); if(!R || R.length < 2) return null;
-    const H = R[0].map(nk), ix = kolonlar.map(k => H.findIndex(h => h.indexOf(nk(k)) === 0)), ak = H.findIndex(h => h.indexOf("AKTIF") === 0 || h.indexOf("AKTİF") === 0);
+    const H = R[0].map(nk), ak = H.findIndex(h => h.indexOf("AKTIF") === 0 || h.indexOf("AKTİF") === 0);
+    const ix = kolonlar.map(k => { for(const a of [].concat(k)){ const i = H.findIndex(h => h.indexOf(nk(a)) === 0); if(i >= 0) return i; } return -1; });
     if(ix[0] < 0) return null;
-    const out = R.slice(1).filter(r => S(r[ix[0]]) && !(ak >= 0 && hayirMi(r[ak]))).map(r => f(ix.map(i => i < 0 ? "" : r[i])));
+    const out = R.slice(1).filter(r => S(r[ix[0]]) && !(ak >= 0 && hayirMi(r[ak]))).map(r => f(ix.map(i => i < 0 ? "" : r[i]), ix));
     return out.length ? out : null;
   };
   const E = {};
-  E.fuar = oku("Fuarlar", ["Fuar Adı", "Ülke Kodu", "Başlangıç", "Bitiş"], v => [S(v[0]), S(v[1]).toUpperCase().slice(0, 2), iso(v[2]), iso(v[3])]);
-  E.firsat = oku("Fırsat Tipleri", ["Kod", "Açıklama (Türkçe)", "Açıklama (İngilizce)"], v => [S(v[0]).toUpperCase(), S(v[1]), S(v[2])]);
-  E.odeme = oku("Ödeme Şekilleri", ["Türkçe", "İngilizce", "Rusça", "İspanyolca"], v => v.map(S));
-  E.teslim = oku("Teslim Şekilleri", ["Kod", "Açıklama (Türkçe)", "Açıklama (İngilizce)", "Navlun", "Sigorta"], v => [S(v[0]).toUpperCase(), S(v[1]), S(v[2]), evetMi(v[3]) ? 1 : 0, evetMi(v[4]) ? 1 : 0]);
+  E.fuar = oku("Fuarlar", [["Fuar Adı", "Lead Etiketi"], "Ülke Kodu", "Başlangıç", "Bitiş"], v => [S(v[0]), S(v[1]).toUpperCase().slice(0, 2), iso(v[2]), iso(v[3])]);
+  E.firsat = oku("Fırsat Tipleri", ["Kod", ["Açıklama (Türkçe)", "Açıklama"], "Açıklama (İngilizce)"], v => [S(v[0]).toUpperCase(), S(v[1]), S(v[2])]);
+  E.odeme = oku(["Ödeme Şekilleri", "Ödeme Tipleri"], [["Türkçe", "Açıklama (Türkçe)"], ["İngilizce", "Açıklama (İngilizce)"], "Rusça", "İspanyolca"], v => v.map(S));
+  const TDEF = {}; TESLIM_VARS.forEach(r => { TDEF[r[0]] = [r[3], r[4]]; });   // navlun / sigorta kolonu yoksa Incoterms'teki olağan kural
+  E.teslim = oku(["Teslim Şekilleri", "Yükleme Tipleri"], ["Kod", "Açıklama (Türkçe)", "Açıklama (İngilizce)", "Navlun", "Sigorta"], (v, ix) => { const k = S(v[0]).toUpperCase(), d = TDEF[k] || [0, 0]; return [k, S(v[1]), S(v[2]), ix[3] < 0 ? d[0] : (evetMi(v[3]) ? 1 : 0), ix[4] < 0 ? d[1] : (evetMi(v[4]) ? 1 : 0)]; });
   E.banka = oku("Banka Hesapları", ["Hesap (", "Hesap Adı", "Banka", "Şube", "SWIFT", "Hesap No", "IBAN", "Para Birimi"], v => v.slice(0, 7).map(S).concat([S(v[7]).toUpperCase()]));
   const mt = oku("Sabit Metinler", ["Alan", "Türkçe", "İngilizce", "Rusça", "İspanyolca"], v => v.map(S));
-  if(mt){ const AN = {URETICI: "uretici", URETİCİ: "uretici", KURULUMMETNI: "kurulum", KURULUMMETNİ: "kurulum", ALTNOT: "not", EXWFABRIKAADRESI: "exw", EXWFABRİKAADRESİ: "exw"};
+  if(mt){ const AN = {"ÜRETICI": "uretici", URETICI: "uretici", URETİCİ: "uretici", KURULUMMETNI: "kurulum", KURULUMMETNİ: "kurulum", ALTNOT: "not", EXWFABRIKAADRESI: "exw", EXWFABRİKAADRESİ: "exw"};
     const o = {}; mt.forEach(r => { const k = AN[nk(r[0])]; if(k) o[k] = r.slice(1, 5); }); if(Object.keys(o).length) E.metin = o; }
+  // sürüm 2026.12.22-1: ERP cari ve ilgili kişi listeleri (teklifte firma / ilgili kişi yazarken öneri) — büyük olduğu için IndexedDB'de
+  const temiz = v => { const x = S(v); return x === "*" || x === "-" ? "" : x; };
+  const cariR = sayfa(["Cari Listesi"]), kisiR = sayfa(["Cari İlgili Kişi Listesi"]);
+  if(cariR && cariR.length > 1){
+    const H = cariR[0].map(nk), c = k => H.findIndex(h => h.indexOf(nk(k)) === 0);
+    const ck = c("Cari Kodu"), ca = c("Cari Adı"), cu = c("Ülke"), cs = c("Şehir"), ct = c("Telefon"), cm = c("Email"), cd = c("Dil");
+    const CR = cariR.slice(1).filter(r => temiz(r[ca])).map(r => [temiz(r[ck]), temiz(r[ca]), temiz(r[cu]).toUpperCase().slice(0, 2), temiz(r[cs]), temiz(r[ct]), temiz(r[cm]), temiz(r[cd]).toUpperCase()]);
+    let KR = [];
+    if(kisiR && kisiR.length > 1){
+      const H2 = kisiR[0].map(nk), c2 = k => H2.findIndex(h => h.indexOf(nk(k)) === 0);
+      const kk = c2("Cari Kodu"), ka = c2("Ad Soyad"), kt = c2("Telefon"), km = c2("Email"), kv = c2("Varsayılan");
+      KR = kisiR.slice(1).filter(r => temiz(r[ka])).map(r => [temiz(r[kk]), temiz(r[ka]), temiz(r[kt]), temiz(r[km]), S(r[kv]) === "1" ? 1 : 0]);
+    }
+    cariKur({c: CR, k: KR});
+    kvPut("cari", {c: CR, k: KR}).catch(() => {});
+    sonuc.listeler.push("Cari Listesi (" + CR.length + " firma, " + KR.length + " kişi)");
+  }
   const AD = {fuar: "Fuarlar", firsat: "Fırsat Tipleri", odeme: "Ödeme Şekilleri", teslim: "Teslim Şekilleri", banka: "Banka Hesapları", metin: "Sabit Metinler"};
   Object.keys(E).forEach(k => { if(!E[k]) delete E[k]; else sonuc.listeler.push(AD[k]); });
   localStorage.setItem(CANLI_LST, JSON.stringify(E));
